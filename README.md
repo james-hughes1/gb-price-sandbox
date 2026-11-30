@@ -128,7 +128,11 @@ tests/
 
 ## Limitations
 
-_To come._
+- **Data revisions.** Elexon (Market Index Price) and PV_Live can revise recent values after
+  first publishing them. A live forecast on the morning of D-1 sees the first published
+  version, but the backtest only ever sees the final revision, so live inputs can differ
+  slightly from what the models were evaluated on. NESO's demand and wind forecasts are not
+  affected: every vintage is stored and the one published by the issue time is used.
 
 ## How this was built
 

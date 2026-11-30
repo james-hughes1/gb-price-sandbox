@@ -123,7 +123,7 @@ def test_mask_is_idempotent_and_leaves_forecasts_alone():
     pd.testing.assert_frame_equal(once[["demand_mw", "wind_mw"]], raw[["demand_mw", "wind_mw"]])
 
 
-def test_build_issue_frame_loads_the_window(monkeypatch, tmp_path):
+def test_build_issue_frame_loads_the_window(monkeypatch):
     day = dt.date(2024, 6, 12)
     raw, solar = _raw(missing_share=0)
     calls = {}
