@@ -44,6 +44,11 @@ def issue_time(day: dt.date, hour: int = 10, minute: int = 0) -> pd.Timestamp:
     return local.tz_localize(LONDON).tz_convert("UTC")
 
 
+def published_cutoff(day: dt.date, hour: int = 10) -> pd.Timestamp:
+    """Latest period *end* (UTC) whose realised price is known at ``day``'s issue time."""
+    return issue_time(day, hour) - MID_PUBLICATION_MARGIN
+
+
 def day_periods(day: dt.date) -> pd.DatetimeIndex:
     """All half-hourly period starts (UTC) for GB delivery day ``day`` (46, 48 or 50)."""
     start = pd.Timestamp(day).tz_localize(LONDON)

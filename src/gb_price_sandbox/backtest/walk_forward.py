@@ -14,7 +14,7 @@ from gb_price_sandbox.config import Settings
 from gb_price_sandbox.data.cache import cached_parquet
 from gb_price_sandbox.features.dataset import FEATURE_COLUMNS, TARGET
 from gb_price_sandbox.models.base import QUANTILE_COLUMNS, Forecaster, HistoryForecaster
-from gb_price_sandbox.timing import MID_PUBLICATION_MARGIN, PERIOD, issue_time
+from gb_price_sandbox.timing import PERIOD, issue_time, published_cutoff
 
 #: Days of published history handed to a :class:`HistoryForecaster` for each delivery day.
 HISTORY_DAYS = 35
@@ -34,11 +34,6 @@ def training_mask(
     if max_train_days is not None:
         mask &= data["delivery_day"] > last_train_day - dt.timedelta(days=max_train_days)
     return mask
-
-
-def published_cutoff(day: dt.date, hour: int = 10) -> pd.Timestamp:
-    """Latest period *end* whose price is known at delivery day ``day``'s issue time."""
-    return issue_time(day, hour) - MID_PUBLICATION_MARGIN
 
 
 def _predict_with_history(

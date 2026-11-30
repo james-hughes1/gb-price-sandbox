@@ -123,23 +123,41 @@ def build_dataset(
     )
 
     def build() -> pd.DataFrame:
-        start, end = london_midnight(start_day), london_midnight(end_day)
-        grid = pd.date_range(start, end, freq=PERIOD, inclusive="left", name="start_time")
-
-        mid = load_market_index_price(start, end, settings)
-        frame = pd.DataFrame(index=grid)
-        frame["price"] = mid["price"].reindex(grid)
-        frame["volume_mwh"] = mid["volume"].reindex(grid)
-
-        for col, loader in (("demand_mw", load_demand_forecast), ("wind_mw", load_wind_forecast)):
-            chosen = select_vintage(loader(start, end, settings), hour=hour)
-            frame[col] = chosen[col].reindex(grid)
-        frame["residual_demand_mw"] = frame["demand_mw"] - frame["wind_mw"]
-        return add_calendar_and_lag_features(frame, PRICE_LAG_DAYS, hour)
+        raw = assemble_raw(start_day, end_day, settings, hour=hour)
+        return add_calendar_and_lag_features(raw, PRICE_LAG_DAYS, hour)
 
     df = cached_parquet(path, build, refresh=refresh)
     df["delivery_day"] = pd.to_datetime(df["delivery_day"]).dt.date
     return df
+
+
+def assemble_raw(
+    start_day: dt.date, end_day: dt.date, settings: Settings, *, hour: int = 10
+) -> pd.DataFrame:
+    """Price, volume and point-in-time demand and wind forecasts, delivery days ``[start, end)``.
+
+    The input to :func:`add_calendar_and_lag_features`, shared by the backtest dataset
+    (:func:`build_dataset`) and the live issue path
+    (:func:`gb_price_sandbox.features.issue.build_issue_frame`), so both build features the
+    same way.
+
+    Returns:
+        Frame on the complete half-hourly UTC grid with ``price``, ``volume_mwh``,
+        ``demand_mw``, ``wind_mw`` and ``residual_demand_mw``. Periods with no data are NaN.
+    """
+    start, end = london_midnight(start_day), london_midnight(end_day)
+    grid = pd.date_range(start, end, freq=PERIOD, inclusive="left", name="start_time")
+
+    mid = load_market_index_price(start, end, settings)
+    frame = pd.DataFrame(index=grid)
+    frame["price"] = mid["price"].reindex(grid)
+    frame["volume_mwh"] = mid["volume"].reindex(grid)
+
+    for col, loader in (("demand_mw", load_demand_forecast), ("wind_mw", load_wind_forecast)):
+        chosen = select_vintage(loader(start, end, settings), hour=hour)
+        frame[col] = chosen[col].reindex(grid)
+    frame["residual_demand_mw"] = frame["demand_mw"] - frame["wind_mw"]
+    return frame
 
 
 def complete_days(frame: pd.DataFrame, columns: list[str]) -> np.ndarray:
