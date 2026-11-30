@@ -8,7 +8,6 @@ import pytest
 
 from gb_price_sandbox import app_data
 from gb_price_sandbox.backtest import model_fingerprint, walk_forward
-from gb_price_sandbox.backtest.walk_forward import published_cutoff
 from gb_price_sandbox.features.dataset import FEATURE_COLUMNS
 from gb_price_sandbox.models import (
     FAMILIES,
@@ -20,7 +19,7 @@ from gb_price_sandbox.models import (
     sort_quantiles,
 )
 from gb_price_sandbox.models import linear_quantile as lq
-from gb_price_sandbox.timing import PERIOD
+from gb_price_sandbox.timing import PERIOD, published_cutoff
 from tests.test_backtest import synthetic_dataset
 
 TEST_START, TEST_END = dt.date(2024, 3, 1), dt.date(2024, 3, 8)
