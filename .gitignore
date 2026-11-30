@@ -25,3 +25,6 @@ htmlcov/
 
 # Claude Code local settings (shared settings.json is committed)
 .claude/settings.local.json
+
+# Development notes
+ROADMAP.md
