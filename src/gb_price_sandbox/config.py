@@ -6,7 +6,7 @@ All settings use the ``GBPS_`` prefix. No secrets live in the repo; see ``.env.e
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -21,6 +21,10 @@ class Settings:
         open_meteo_base_url: Base URL of Open-Meteo's historical forecast API.
         pv_live_base_url: Base URL of Sheffield Solar's PV_Live API.
         bank_holidays_url: GOV.UK bank holidays JSON feed.
+        database_url: SQLAlchemy URL of the Postgres database that stores live forecasts,
+            e.g. ``postgresql+psycopg://user:password@host/db``. ``None`` (the default) means
+            no database: the backtests and app pages that don't need one still work. Kept out
+            of ``repr`` so the password never ends up in logs.
     """
 
     data_dir: Path = Path("data")
@@ -29,6 +33,7 @@ class Settings:
     open_meteo_base_url: str = "https://historical-forecast-api.open-meteo.com/v1"
     pv_live_base_url: str = "https://api.solar.sheffield.ac.uk/pvlive/api/v4"
     bank_holidays_url: str = "https://www.gov.uk/bank-holidays.json"
+    database_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -49,6 +54,7 @@ class Settings:
             open_meteo_base_url=env.get("GBPS_OPEN_METEO_BASE_URL", defaults.open_meteo_base_url),
             pv_live_base_url=env.get("GBPS_PV_LIVE_BASE_URL", defaults.pv_live_base_url),
             bank_holidays_url=env.get("GBPS_BANK_HOLIDAYS_URL", defaults.bank_holidays_url),
+            database_url=env.get("GBPS_DATABASE_URL") or None,
         )
 
 
