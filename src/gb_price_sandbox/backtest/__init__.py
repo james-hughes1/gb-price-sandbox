@@ -4,6 +4,7 @@ from gb_price_sandbox.backtest.evaluate import METRICS, common_rows, leaderboard
 from gb_price_sandbox.backtest.walk_forward import (
     backtest_cache_path,
     cached_walk_forward,
+    fit_for_issue,
     model_fingerprint,
     training_mask,
     walk_forward,
@@ -13,6 +14,7 @@ __all__ = [
     "METRICS",
     "backtest_cache_path",
     "cached_walk_forward",
+    "fit_for_issue",
     "model_fingerprint",
     "common_rows",
     "leaderboard",

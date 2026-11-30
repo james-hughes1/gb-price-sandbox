@@ -36,6 +36,43 @@ def training_mask(
     return mask
 
 
+def fit_for_issue(
+    data: pd.DataFrame,
+    make_model: Callable[[], Forecaster],
+    first_forecast_day: dt.date,
+    *,
+    max_train_days: int | None = None,
+    features: Sequence[str] = FEATURE_COLUMNS,
+    hour: int = 10,
+) -> Forecaster:
+    """Fit a fresh model on everything known at ``first_forecast_day``'s issue time.
+
+    The one place models are trained: the walk-forward backtest calls it for every refit and
+    the live retrain job (:mod:`gb_price_sandbox.jobs.retrain`) calls it weekly, so a deployed
+    model is trained exactly the way the backtest that justified it was.
+
+    Args:
+        data: Output of :func:`gb_price_sandbox.features.dataset.build_dataset` (or a frame
+            with the same columns plus any feature groups).
+        make_model: Zero-argument factory returning an unfitted model.
+        first_forecast_day: First delivery day the model will forecast. Training targets run
+            to two days before it (see :func:`training_mask`).
+        max_train_days: Train on only the last this-many days (default: all history).
+        features: Columns the model may see.
+        hour: Forecast issue hour, London time on D-1.
+
+    Returns:
+        The fitted model.
+    """
+    train = data[training_mask(data, first_forecast_day, max_train_days)]
+    if train.empty:
+        raise ValueError(f"no training data before {first_forecast_day}")
+    # Leakage guard: every training target period has ended by the issue time.
+    if train.index.max() + PERIOD > issue_time(first_forecast_day, hour):
+        raise AssertionError(f"training data for {first_forecast_day} extends past its issue time")
+    return make_model().fit(train[list(features)], train[TARGET])
+
+
 def _predict_with_history(
     model: HistoryForecaster,
     data: pd.DataFrame,
@@ -109,14 +146,9 @@ def walk_forward(
     outputs = []
     for done, block in enumerate(blocks, start=1):
         first = block[0]
-        train = data[training_mask(data, first, max_train_days)]
-        if train.empty:
-            raise ValueError(f"no training data before {first}")
-        # Leakage guard: every training target period has ended by the issue time.
-        if train.index.max() + PERIOD > issue_time(first, hour):
-            raise AssertionError(f"training data for {first} extends past its issue time")
-
-        model = make_model().fit(train[features], train[TARGET])
+        model = fit_for_issue(
+            data, make_model, first, max_train_days=max_train_days, features=features, hour=hour
+        )
         rows = data[data["delivery_day"].isin(block)]
         if getattr(model, "uses_history", False):
             pred = _predict_with_history(model, data, block, features, hour)
