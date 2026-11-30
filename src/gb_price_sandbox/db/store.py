@@ -96,17 +96,25 @@ def register_model_version(
 
 
 def latest_model_version(
-    conn: Connection, model_name: str, *, trained_through_max: dt.date | None = None
+    conn: Connection,
+    model_name: str,
+    *,
+    fingerprint: str | None = None,
+    trained_through_max: dt.date | None = None,
 ) -> ModelVersion | None:
     """The most recently trained version of ``model_name``, or ``None`` if there is none.
 
     Args:
         conn: Open connection.
         model_name: Model to look up.
+        fingerprint: Only consider versions built from this code and settings
+            (:func:`~gb_price_sandbox.backtest.model_fingerprint`).
         trained_through_max: Only consider versions trained on data up to this day. A backfill
             for delivery day D passes D - 2, to use the model that was current at the time.
     """
     query = sa.select(model_versions).where(model_versions.c.model_name == model_name)
+    if fingerprint is not None:
+        query = query.where(model_versions.c.fingerprint == fingerprint)
     if trained_through_max is not None:
         query = query.where(model_versions.c.trained_through <= trained_through_max)
     query = query.order_by(model_versions.c.trained_through.desc(), model_versions.c.id.desc())

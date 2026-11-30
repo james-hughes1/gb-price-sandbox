@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from gb_price_sandbox.artifacts import slug
 from gb_price_sandbox.backtest import cached_walk_forward
 from gb_price_sandbox.config import Settings
 from gb_price_sandbox.models import MODEL_SPECS_BY_NAME, MODELS
@@ -31,10 +32,6 @@ PRETRAINED_MODELS: tuple[str, ...] = ("Seasonal naive", "LEAR")
 def pretrained_dir(settings: Settings) -> Path:
     """Folder holding the pretrained forecasts and their manifest."""
     return settings.data_dir / "processed" / "pretrained"
-
-
-def _slug(name: str) -> str:
-    return "".join(c if c.isalnum() else "_" for c in name.lower())
 
 
 @dataclass(frozen=True)
@@ -79,7 +76,7 @@ def pretrain(
             retrain_every_days=spec.retrain_every_days,
             max_train_days=spec.max_train_days,
         )
-        path = folder / f"{_slug(name)}.parquet"
+        path = folder / f"{slug(name)}.parquet"
         res.to_parquet(path)
         files[name] = path.name
         results[name] = res
