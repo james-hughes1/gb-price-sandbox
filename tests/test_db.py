@@ -1,18 +1,10 @@
 """Database tests against a real Postgres server.
 
-Tests that need a database are skipped unless ``GBPS_TEST_DATABASE_URL`` points at a Postgres
-server the tests may create and drop databases on (CI runs one as a service). Locally::
-
-    docker run -d --name gbps-pg -e POSTGRES_PASSWORD=postgres -p 5433:5432 postgres:17
-    GBPS_TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5433/postgres \\
-        uv run pytest tests/test_db.py
-
-Each module run gets its own freshly migrated database, dropped afterwards.
+Tests that need a database are skipped unless ``GBPS_TEST_DATABASE_URL`` is set; see
+``tests/conftest.py``.
 """
 
 import datetime as dt
-import os
-import uuid
 
 import numpy as np
 import pandas as pd
@@ -20,7 +12,6 @@ import pytest
 import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from gb_price_sandbox.config import Settings
@@ -30,57 +21,15 @@ from gb_price_sandbox.db.store import (
     DatabaseNotConfiguredError,
     engine_from_settings,
     latest_model_version,
-    make_engine,
     read_predictions,
     register_model_version,
     write_forecast,
 )
 from gb_price_sandbox.models.base import QUANTILE_COLUMNS
 from gb_price_sandbox.timing import day_periods, issue_time
-
-ADMIN_URL = os.environ.get("GBPS_TEST_DATABASE_URL")
+from tests.conftest import fresh_database
 
 DAY = dt.date(2026, 6, 12)
-
-
-def _fresh_database():
-    """Create an empty database; return (url, drop function). Skips the test without a server."""
-    if not ADMIN_URL:
-        pytest.skip("set GBPS_TEST_DATABASE_URL to a Postgres server to run")
-    name = f"gbps_test_{uuid.uuid4().hex[:10]}"
-    admin = sa.create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        conn.execute(sa.text(f'CREATE DATABASE "{name}"'))
-    url = make_url(ADMIN_URL).set(database=name).render_as_string(hide_password=False)
-
-    def drop():
-        with admin.connect() as conn:
-            conn.execute(sa.text(f'DROP DATABASE "{name}" WITH (FORCE)'))
-        admin.dispose()
-
-    return url, drop
-
-
-@pytest.fixture(scope="module")
-def engine():
-    url, drop = _fresh_database()
-    migrate.upgrade(url)
-    eng = make_engine(url)
-    yield eng
-    eng.dispose()
-    drop()
-
-
-@pytest.fixture(autouse=True)
-def _clean(request):
-    yield
-    if "engine" in request.fixturenames:
-        with request.getfixturevalue("engine").begin() as conn:
-            conn.execute(
-                sa.text(
-                    "TRUNCATE predictions, forecast_runs, model_versions RESTART IDENTITY CASCADE"
-                )
-            )
 
 
 def _quantiles(day=DAY, centre=80.0):
@@ -105,7 +54,7 @@ def _register(conn, name="LEAR", trained_through=DAY - dt.timedelta(days=2), fin
 
 
 def test_migrations_match_schema_and_reverse_cleanly():
-    url, drop = _fresh_database()
+    url, drop = fresh_database()
     try:
         migrate.upgrade(url)
         eng = sa.create_engine(url)
