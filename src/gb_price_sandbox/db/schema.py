@@ -1,6 +1,6 @@
 """Database schema for live forecasts (SQLAlchemy Core).
 
-Three tables, in a header/detail layout:
+Two header/detail pairs:
 
 - ``model_versions``: one row per trained model artifact (the model registry). Weekly retrains
   add rows; nothing is overwritten.
@@ -8,6 +8,9 @@ Three tables, in a header/detail layout:
   and when. The unique key makes the first forecast for a day the only one, so the live track
   record can't be quietly improved by re-running a day after the outcome is known.
 - ``predictions``: the 46, 48 or 50 half-hourly quantiles of each run.
+- ``dispatch_plans``: a battery schedule optimised against one forecast run's median, for one
+  battery specification, with the revenue it expects at the forecast prices.
+- ``dispatch_periods``: the plan's half-hourly charge, discharge and state of charge.
 
 All timestamps are ``timestamptz`` (stored as UTC), matching the package's tz-aware UTC
 convention. Changes to this file need an Alembic migration: run
@@ -97,4 +100,46 @@ predictions = sa.Table(
     sa.Column("q50", sa.Double),
     sa.Column("q90", sa.Double),
     sa.CheckConstraint("q10 <= q50 AND q50 <= q90", name="quantiles_ordered"),
+)
+
+dispatch_plans = sa.Table(
+    "dispatch_plans",
+    metadata,
+    sa.Column("id", sa.Integer, sa.Identity(), primary_key=True),
+    sa.Column(
+        "forecast_run_id",
+        sa.Integer,
+        sa.ForeignKey("forecast_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    # The BatterySpec's fields. Part of the key, so the same forecast can drive plans for
+    # different batteries.
+    sa.Column("battery", JSONB, nullable=False),
+    # Revenue the plan expects if the forecast is right (GBP). The realised revenue comes later,
+    # once the day's prices are known.
+    sa.Column("expected_revenue", sa.Double, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+    sa.UniqueConstraint("forecast_run_id", "battery", name="uq_dispatch_plans_run_battery"),
+)
+
+dispatch_periods = sa.Table(
+    "dispatch_periods",
+    metadata,
+    sa.Column(
+        "plan_id",
+        sa.Integer,
+        sa.ForeignKey("dispatch_plans.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    sa.Column("period_start", sa.DateTime(timezone=True), primary_key=True),
+    # The price the plan was optimised against (the forecast median), GBP/MWh.
+    sa.Column("planned_price", sa.Double, nullable=False),
+    sa.Column("charge_mw", sa.Double, nullable=False),
+    sa.Column("discharge_mw", sa.Double, nullable=False),
+    # Energy stored at the end of the period.
+    sa.Column("soc_mwh", sa.Double, nullable=False),
+    sa.CheckConstraint("charge_mw >= 0 AND discharge_mw >= 0", name="power_non_negative"),
+    sa.CheckConstraint("soc_mwh >= 0", name="soc_non_negative"),
 )

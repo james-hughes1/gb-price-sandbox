@@ -18,13 +18,20 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 
 from gb_price_sandbox.config import Settings
-from gb_price_sandbox.db.schema import forecast_runs, model_versions, predictions
+from gb_price_sandbox.db.schema import (
+    dispatch_periods,
+    dispatch_plans,
+    forecast_runs,
+    model_versions,
+    predictions,
+)
 from gb_price_sandbox.models.base import QUANTILE_COLUMNS
 from gb_price_sandbox.timing import day_periods, ensure_utc_index, issue_time
 
@@ -231,4 +238,119 @@ def read_predictions(
     for col in ("issued_at", "period_start"):
         frame[col] = pd.to_datetime(frame[col], utc=True)
     frame[list(QUANTILE_COLUMNS)] = frame[list(QUANTILE_COLUMNS)].astype(float)
+    return frame
+
+
+def forecast_run_ids(conn: Connection, delivery_day: dt.date) -> dict[str, int]:
+    """Run id of every model that has forecast ``delivery_day``, by model name."""
+    rows = conn.execute(
+        sa.select(forecast_runs.c.model_name, forecast_runs.c.id).where(
+            forecast_runs.c.delivery_day == delivery_day
+        )
+    )
+    return {name: run_id for name, run_id in rows}
+
+
+def forecast_days(conn: Connection) -> list[dt.date]:
+    """Every delivery day with at least one stored forecast, oldest first."""
+    query = (
+        sa.select(forecast_runs.c.delivery_day).distinct().order_by(forecast_runs.c.delivery_day)
+    )
+    return list(conn.execute(query).scalars())
+
+
+#: Solver output within this of zero is treated as zero (HiGHS can return e.g. -1e-12).
+_SOLVER_TOLERANCE = 1e-6
+
+
+def write_dispatch_plan(
+    conn: Connection, forecast_run_id: int, battery: dict[str, float], schedule: pd.DataFrame
+) -> int | None:
+    """Store a battery schedule planned on a forecast run, unless one exists for this battery.
+
+    Args:
+        conn: Open connection (use a transaction: the plan and its periods go together).
+        forecast_run_id: Run whose median forecast the schedule was optimised against.
+        battery: The battery's parameters (``dataclasses.asdict`` of a ``BatterySpec``).
+        schedule: Output of :func:`~gb_price_sandbox.optimise.battery.optimise_dispatch`:
+            indexed by period start (UTC) with ``price``, ``charge_mw``, ``discharge_mw``,
+            ``soc_mwh`` and ``revenue``.
+
+    Returns:
+        The new plan's id, or ``None`` if this run already has a plan for this battery.
+    """
+    plan_id = conn.execute(
+        pg_insert(dispatch_plans)
+        .values(
+            forecast_run_id=forecast_run_id,
+            battery=battery,
+            expected_revenue=float(schedule["revenue"].sum()),
+        )
+        .on_conflict_do_nothing(index_elements=["forecast_run_id", "battery"])
+        .returning(dispatch_plans.c.id)
+    ).scalar_one_or_none()
+    if plan_id is None:
+        return None
+
+    def clean(col: str) -> np.ndarray:
+        values = schedule[col].to_numpy(dtype=float)
+        return np.where(np.abs(values) < _SOLVER_TOLERANCE, 0.0, values)
+
+    charge, discharge, soc = clean("charge_mw"), clean("discharge_mw"), clean("soc_mwh")
+    index = ensure_utc_index(schedule.index)
+    rows = [
+        {
+            "plan_id": plan_id,
+            "period_start": start.to_pydatetime(),
+            "planned_price": float(price),
+            "charge_mw": float(c),
+            "discharge_mw": float(d),
+            "soc_mwh": float(e),
+        }
+        for start, price, c, d, e in zip(
+            index, schedule["price"], charge, discharge, soc, strict=True
+        )
+    ]
+    conn.execute(dispatch_periods.insert(), rows)
+    return plan_id
+
+
+def read_dispatch(conn: Connection, delivery_day: dt.date) -> pd.DataFrame:
+    """Every stored battery schedule for ``delivery_day``, one row per (plan, period).
+
+    Returns:
+        Columns ``model_name``, ``plan_id``, ``battery`` (dict), ``expected_revenue``,
+        ``period_start`` (tz-aware UTC), ``planned_price``, ``charge_mw``, ``discharge_mw`` and
+        ``soc_mwh``, sorted by model then period.
+    """
+    query = (
+        sa.select(
+            forecast_runs.c.model_name,
+            dispatch_plans.c.id.label("plan_id"),
+            dispatch_plans.c.battery,
+            dispatch_plans.c.expected_revenue,
+            dispatch_periods.c.period_start,
+            dispatch_periods.c.planned_price,
+            dispatch_periods.c.charge_mw,
+            dispatch_periods.c.discharge_mw,
+            dispatch_periods.c.soc_mwh,
+        )
+        .join(dispatch_plans, dispatch_plans.c.forecast_run_id == forecast_runs.c.id)
+        .join(dispatch_periods, dispatch_periods.c.plan_id == dispatch_plans.c.id)
+        .where(forecast_runs.c.delivery_day == delivery_day)
+        .order_by(forecast_runs.c.model_name, dispatch_periods.c.period_start)
+    )
+    columns = [
+        "model_name",
+        "plan_id",
+        "battery",
+        "expected_revenue",
+        "period_start",
+        "planned_price",
+        "charge_mw",
+        "discharge_mw",
+        "soc_mwh",
+    ]
+    frame = pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
+    frame["period_start"] = pd.to_datetime(frame["period_start"], utc=True)
     return frame
