@@ -6,6 +6,7 @@ from gb_price_sandbox.backtest.walk_forward import (
     cached_walk_forward,
     fit_for_issue,
     model_fingerprint,
+    predict_for_issue,
     training_mask,
     walk_forward,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "cached_walk_forward",
     "fit_for_issue",
     "model_fingerprint",
+    "predict_for_issue",
     "common_rows",
     "leaderboard",
     "training_mask",

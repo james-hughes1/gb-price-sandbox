@@ -101,6 +101,30 @@ def _predict_with_history(
     return pd.concat(parts)
 
 
+def predict_for_issue(
+    model: Forecaster | HistoryForecaster,
+    data: pd.DataFrame,
+    day: dt.date,
+    *,
+    features: Sequence[str] = FEATURE_COLUMNS,
+    hour: int = 10,
+) -> pd.DataFrame:
+    """Quantile forecast for delivery day ``day`` from a fitted model, as the backtest makes it.
+
+    Used by the live forecast job. A :class:`HistoryForecaster` also gets the prices published
+    by ``day``'s issue time, exactly as in :func:`walk_forward`, so ``data`` must reach back at
+    least :data:`HISTORY_DAYS` before ``day``.
+
+    Returns:
+        Frame indexed by ``day``'s period starts with ``QUANTILE_COLUMNS``.
+    """
+    features = list(features)
+    if getattr(model, "uses_history", False):
+        return _predict_with_history(model, data, [day], features, hour)
+    rows = data[data["delivery_day"] == day]
+    return model.predict_quantiles(rows[features])[list(QUANTILE_COLUMNS)]
+
+
 def walk_forward(
     data: pd.DataFrame,
     make_model: Callable[[], Forecaster],
