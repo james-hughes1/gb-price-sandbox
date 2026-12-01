@@ -1,0 +1,65 @@
+# The whole live stack on your machine, built from the same image Cloud Run runs:
+#
+#   docker compose up --build              # Postgres, migrations, then the app on :8501
+#   docker compose run --rm daily          # the daily job: retrain, forecast tomorrow, plan
+#   docker compose run --rm daily --day 2026-11-20   # or forecast a past day
+#   docker compose down                    # stop (add -v to also wipe the local database)
+#
+# A rehearsal, not the live track record: only the production database counts. The data cache
+# is your local ./data, as on Cloud Run where the bucket is mounted at /app/data.
+
+x-app: &app
+  image: gb-price-sandbox:local
+  environment:
+    GBPS_DATA_DIR: /app/data
+    GBPS_DATABASE_URL: postgresql+psycopg://gbps:gbps@db:5432/gbps
+    GBPS_GIT_SHA: ${GBPS_GIT_SHA:-local}
+  volumes:
+    - ./data:/app/data
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: gbps
+      POSTGRES_PASSWORD: gbps
+      POSTGRES_DB: gbps
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Reachable from the host too (e.g. `uv run` against it), on a port that doesn't clash with
+    # a local Postgres (5432) or the test container (5433).
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gbps -d gbps"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  migrate:
+    <<: *app
+    build: .
+    command: ["python", "-m", "gb_price_sandbox.db", "upgrade"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    <<: *app
+    ports:
+      - "8501:8501"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  daily:
+    <<: *app
+    entrypoint: ["python", "-m", "gb_price_sandbox.jobs.daily"]
+    command: []
+    profiles: [jobs]  # not started by `up`; run it on demand, like the Cloud Scheduler trigger
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

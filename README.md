@@ -55,21 +55,40 @@ docker run --rm -p 8501:8501 -v "$PWD/data:/app/data" -e PRETRAIN_ON_START=1 gb-
 `PRETRAIN_ON_START=1` refreshes the Battery page's forecasts before serving (about 35 s, cached
 afterwards).
 
+### Full live stack locally (Docker Compose)
+
+`compose.yaml` runs what production runs, from the same image: Postgres, the migrations, the app,
+and the daily live job (retrain what's due, forecast tomorrow, plan the battery).
+
+```bash
+docker compose up --build               # Postgres, migrations, then the app on localhost:8501
+docker compose run --rm daily           # the daily job (after 10:00 London, for tomorrow)
+docker compose run --rm daily --day 2026-11-20   # or a past day
+docker compose down -v                  # stop and wipe the local database
+```
+
+The local database is a rehearsal: only the production database is the live track record. The
+first run of the daily job trains every live model, so it takes a few minutes.
+
 ### Deploy to Google Cloud
 
 Cloud Run, set up for minimum cost: the app scales to zero when idle (so the first visit after a
-quiet spell is slower), a Cloud Run Job refreshes the Battery forecasts daily at 10:15 London
-time, and both share a Cloud Storage bucket mounted at `/app/data`, so no code changes are needed.
+quiet spell is slower). Two scheduled Cloud Run Jobs run each morning: the live job (retrain
+what's due, forecast tomorrow, plan the battery) at 10:15 London time, writing to Postgres, and
+the Battery page's pretrain at 10:45. Everything shares a Cloud Storage bucket mounted at
+`/app/data`. The database URL lives in Secret Manager.
 
 ```
-Cloud Scheduler (10:15 London) ──► Cloud Run Job: pretrain ──writes──► GCS bucket
-Users ──► Cloud Run Service: Streamlit app ◄──reads── (mounted at /app/data)
+Cloud Scheduler (10:15 London) ──► Cloud Run Job: live ──────writes──► Postgres (e.g. Neon)
+Cloud Scheduler (10:45 London) ──► Cloud Run Job: pretrain ──writes──► GCS bucket
+Users ──► Cloud Run Service: Streamlit app ◄──reads── bucket (mounted at /app/data) and Postgres
 ```
 
-First deploy (needs `gcloud` installed and logged in, and a project with billing):
+First deploy (needs `gcloud` installed and logged in, a project with billing, and a Postgres
+database, e.g. a free Neon project):
 
 ```bash
-PROJECT=my-project deploy/gcp.sh setup seed build service job schedule
+PROJECT=my-project deploy/gcp.sh setup secret seed build service job live schedule
 ```
 
 The steps, each safe to re-run:
@@ -77,13 +96,15 @@ The steps, each safe to re-run:
 | Step | What it does |
 |---|---|
 | `setup` | Enables APIs; creates the bucket, a runtime service account and the image repository; grants permissions |
+| `secret` | Prompts for the Postgres URL and stores it in Secret Manager, readable only by the runtime account |
 | `seed` | Uploads your local `data/` cache to the bucket, so nothing is re-downloaded |
 | `build` | Builds the image with Cloud Build |
 | `service` | Deploys the app (scale to zero, at most one instance) and prints its URL |
 | `job` | Deploys the daily pretrain job and runs it once |
-| `schedule` | Creates the daily trigger |
+| `live` | Deploys the daily live job (it migrates the database before each run). Run it once by hand after 10:00 London; before then it refuses to forecast |
+| `schedule` | Creates the daily triggers for both jobs |
 
-Shipping new code afterwards: `PROJECT=my-project deploy/gcp.sh build service job`, or connect a
+Shipping new code afterwards: `PROJECT=my-project deploy/gcp.sh build service job live`, or connect a
 Cloud Build trigger on pushes to `main` using `deploy/cloudbuild.yaml`. Settings (`REGION`,
 `BUCKET`, `PUBLIC`, `MAX_INSTANCES`, ...) are environment variables at the top of
 `deploy/gcp.sh`. `PUBLIC=false` keeps the app private, e.g. behind Identity-Aware Proxy; worth
