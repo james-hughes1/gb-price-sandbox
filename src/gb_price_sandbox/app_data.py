@@ -7,11 +7,13 @@ can wrap them in ``st.cache_data``.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import pandas as pd
 import requests
+from sqlalchemy.engine import Engine
 
 from gb_price_sandbox.backtest import (
     backtest_cache_path,
@@ -22,9 +24,17 @@ from gb_price_sandbox.config import get_settings
 from gb_price_sandbox.data.calendar import bank_holiday_dates, load_bank_holidays
 from gb_price_sandbox.data.open_meteo import load_weather
 from gb_price_sandbox.data.pv_live import load_solar_outturn
+from gb_price_sandbox.db.store import (
+    DatabaseNotConfiguredError,
+    forecast_days,
+    make_engine,
+    read_dispatch,
+    read_predictions,
+)
 from gb_price_sandbox.features import explore
 from gb_price_sandbox.features.dataset import STUDY_START, build_dataset, london_midnight
 from gb_price_sandbox.features.sets import CORE, FEATURE_GROUPS, FeatureSet
+from gb_price_sandbox.jobs.forecast import CHAMPION
 from gb_price_sandbox.models import (
     DEFAULT_MODELS,
     FAMILIES,
@@ -35,7 +45,7 @@ from gb_price_sandbox.models import (
 )
 from gb_price_sandbox.optimise import PERFECT_FORESIGHT, BatterySpec, battery_backtest
 from gb_price_sandbox.pretrained import Pretrained, load_pretrained
-from gb_price_sandbox.timing import LONDON
+from gb_price_sandbox.timing import LONDON, PERIOD_HOURS
 from gb_price_sandbox.viz.theme import ACTUAL, entity_colors
 
 #: First delivery day forecast in backtests. 2022 is the initial training year.
@@ -538,3 +548,81 @@ def model_settings(name: str, config: SandboxConfig) -> list[tuple[str, str]]:
         if hasattr(model, attr):
             rows.append((attr, str(getattr(model, attr))))
     return [(k, v) for k, v in rows if v]
+
+
+# --- Live forecast tab -----------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=1)
+def _engine_for(url: str) -> Engine:
+    return make_engine(url)
+
+
+def live_engine() -> Engine:
+    """Engine for the live-forecast database (one per process, so connections are pooled).
+
+    Raises:
+        DatabaseNotConfiguredError: ``GBPS_DATABASE_URL`` isn't set.
+    """
+    url = get_settings().database_url
+    if not url:
+        raise DatabaseNotConfiguredError("Set GBPS_DATABASE_URL to show live forecasts.")
+    return _engine_for(url)
+
+
+def live_days() -> list[dt.date]:
+    """Delivery days with stored live forecasts, oldest first."""
+    with live_engine().connect() as conn:
+        return forecast_days(conn)
+
+
+def default_live_day(days: list[dt.date]) -> dt.date:
+    """Tomorrow if it has been forecast, otherwise the latest forecast day."""
+    tomorrow = today_london() + dt.timedelta(days=1)
+    return tomorrow if tomorrow in days else days[-1]
+
+
+@dataclass(frozen=True)
+class LiveDay:
+    """Everything the Live forecast tab shows for one delivery day."""
+
+    day: dt.date
+    forecasts: pd.DataFrame
+    dispatch: pd.DataFrame
+    champion: str
+    issued_at: pd.Timestamp
+
+    @property
+    def models(self) -> list[str]:
+        """Models that forecast this day, champion first."""
+        names = list(dict.fromkeys(self.forecasts["model_name"]))
+        return sorted(names, key=lambda n: n != self.champion)
+
+    def plan(self, model: str) -> pd.DataFrame | None:
+        """The battery plan made on ``model``'s forecast, if there is one."""
+        rows = self.dispatch[self.dispatch["model_name"] == model]
+        return rows if not rows.empty else None
+
+    def summary(self) -> pd.DataFrame:
+        """One row per model: forecast range and what its battery plan expects to earn."""
+        rows = {}
+        for name in self.models:
+            f = self.forecasts[self.forecasts["model_name"] == name]
+            plan = self.plan(name)
+            rows[name] = {
+                "Median low (£/MWh)": f["q50"].min(),
+                "Median high (£/MWh)": f["q50"].max(),
+                "Plan expects (£)": plan["expected_revenue"].iloc[0] if plan is not None else None,
+                "Discharged (MWh)": (
+                    plan["discharge_mw"].sum() * PERIOD_HOURS if plan is not None else None
+                ),
+            }
+        return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def live_day(day: dt.date) -> LiveDay:
+    """Stored forecasts and battery plans for delivery day ``day``."""
+    with live_engine().connect() as conn:
+        forecasts = read_predictions(conn, day)
+        dispatch = read_dispatch(conn, day)
+    return LiveDay(day, forecasts, dispatch, CHAMPION, forecasts["issued_at"].min())

@@ -20,6 +20,8 @@ Use the sidebar to explore:
    relates to price, and a correlation matrix.
 3. **Forecast sandbox**: day-ahead price models backtested walk-forward, on a leaderboard.
 4. **Battery optimiser**: perfect-foresight vs forecast-driven dispatch.
-5. **Scenarios**: illustrative gas shocks and weather-year resampling.
+5. **Live forecast**: tomorrow's forecasts from each live model, made each morning, and
+   the battery plan each one implies.
+6. **Scenarios**: illustrative gas shocks and weather-year resampling.
 """
 )
