@@ -107,6 +107,17 @@ def test_incomplete_forecast_is_not_stored_so_a_rerun_can_fix_it(engine, setting
     assert out["Seasonal naive"].status == "done"
 
 
+def test_refuses_to_forecast_before_the_issue_time(engine, settings, data, trained):
+    early = pd.Timestamp("2024-03-19 09:59", tz="Europe/London")
+    with pytest.raises(job.TooEarlyError):
+        job.forecast(DAY, settings, engine, models=FAST, frame=issue_frame(data), now=early)
+    with engine.connect() as conn:
+        assert read_predictions(conn, DAY).empty
+    on_time = pd.Timestamp("2024-03-19 10:00", tz="Europe/London")
+    out = job.forecast(DAY, settings, engine, models=FAST, frame=issue_frame(data), now=on_time)
+    assert {o.status for o in out} == {"done"}
+
+
 def test_frame_is_only_built_when_needed(engine, settings, data, trained, monkeypatch):
     calls = []
 

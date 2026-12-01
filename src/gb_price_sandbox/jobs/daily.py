@@ -1,8 +1,10 @@
 """The daily job: retrain what's due, forecast tomorrow, plan the battery.
 
-``python -m gb_price_sandbox.jobs.daily`` runs :mod:`~gb_price_sandbox.jobs.retrain` then
-:mod:`~gb_price_sandbox.jobs.forecast` in one process, so one scheduled Cloud Run job covers the
-whole morning. Every step is idempotent, so a re-run after a failure only does what's missing.
+``python -m gb_price_sandbox.jobs.daily`` brings the database schema up to date, then runs
+:mod:`~gb_price_sandbox.jobs.retrain` and :mod:`~gb_price_sandbox.jobs.forecast` in one process,
+so one scheduled Cloud Run job covers the whole morning. Every step is idempotent, so a re-run
+after a failure only does what's missing. Run it at or after 10:00 London: the forecast step
+refuses to run before the issue time.
 """
 
 from __future__ import annotations
@@ -13,8 +15,9 @@ import logging
 import sys
 
 from gb_price_sandbox.config import get_settings
+from gb_price_sandbox.db import migrate
 from gb_price_sandbox.db.store import engine_from_settings
-from gb_price_sandbox.jobs.forecast import forecast, plan_dispatch, report
+from gb_price_sandbox.jobs.forecast import TooEarlyError, forecast, plan_dispatch, report
 from gb_price_sandbox.jobs.retrain import LIVE_MODELS, next_delivery_day, retrain
 
 
@@ -32,9 +35,15 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = get_settings()
     engine = engine_from_settings(settings)
+    # New code can need new tables: apply any pending migrations first (a no-op otherwise).
+    migrate.upgrade(settings.database_url)
     day = args.day or next_delivery_day()
     retrained = retrain(day, settings, engine, models=LIVE_MODELS)
-    forecasts = forecast(day, settings, engine, models=LIVE_MODELS)
+    try:
+        forecasts = forecast(day, settings, engine, models=LIVE_MODELS)
+    except TooEarlyError as exc:
+        print(f"Not forecasting: {exc}")
+        return 1
     plans = plan_dispatch(day, engine)
 
     print(f"Retrain for forecasts from {day}")

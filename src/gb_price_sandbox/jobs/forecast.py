@@ -15,7 +15,9 @@ re-running only fills in what's missing.
 
 A forecast is stored only if every period has every quantile. An incomplete one (say NESO's
 forecast for D was late) fails instead, so a later re-run can still produce a full forecast;
-storing it would have made the gap permanent.
+storing it would have made the gap permanent. For the same reason it refuses to run before the
+issue time: inputs published between the run and 10:00 would be missing from a forecast that
+can never be replaced.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ import pandas as pd
 from sqlalchemy.engine import Engine
 
 from gb_price_sandbox.artifacts import load_model_version
-from gb_price_sandbox.backtest import model_fingerprint, predict_for_issue
+from gb_price_sandbox.backtest import live_fingerprint, predict_for_issue
 from gb_price_sandbox.config import Settings, get_settings
 from gb_price_sandbox.db.store import (
     engine_from_settings,
@@ -47,6 +49,7 @@ from gb_price_sandbox.features.issue import build_issue_frame
 from gb_price_sandbox.jobs.retrain import ISSUE_HOUR, LIVE_MODELS, next_delivery_day
 from gb_price_sandbox.models import MODEL_SPECS_BY_NAME, MODELS, QUANTILE_COLUMNS
 from gb_price_sandbox.optimise.battery import BatterySpec, optimise_dispatch
+from gb_price_sandbox.timing import issue_time
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +71,10 @@ class IncompleteForecastError(RuntimeError):
     """A model's forecast has missing values, so it isn't stored."""
 
 
+class TooEarlyError(RuntimeError):
+    """The forecast was asked for before its issue time."""
+
+
 @dataclass(frozen=True)
 class Outcome:
     """What happened to one model in one step."""
@@ -86,7 +93,7 @@ def _forecast_one(
         version = latest_model_version(
             conn,
             name,
-            fingerprint=model_fingerprint(MODELS[name]),
+            fingerprint=live_fingerprint(MODELS[name]),
             trained_through_max=day - dt.timedelta(days=2),
         )
     if version is None:
@@ -117,6 +124,7 @@ def forecast(
     *,
     models: Sequence[str] = LIVE_MODELS,
     frame: pd.DataFrame | None = None,
+    now: pd.Timestamp | None = None,
 ) -> list[Outcome]:
     """Forecast delivery day ``day`` with every model in ``models`` that hasn't already.
 
@@ -126,10 +134,18 @@ def forecast(
         engine: Database with the model registry and forecasts.
         models: Model names.
         frame: Issue-time features for ``day``; built if omitted, and only if needed.
+        now: Current time (default: the wall clock).
 
     Returns:
         One outcome per model, with the forecast run's id.
+
+    Raises:
+        TooEarlyError: ``now`` is before ``day``'s issue time (10:00 London on D-1).
     """
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    issued = issue_time(day, ISSUE_HOUR)
+    if now < issued:
+        raise TooEarlyError(f"forecasts for {day} can't be made before {issued} (UTC)")
     with engine.connect() as conn:
         existing = forecast_run_ids(conn, day)
     outcomes = []
@@ -213,7 +229,11 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     engine = engine_from_settings(settings)
     day = args.day or next_delivery_day()
-    forecasts = forecast(day, settings, engine, models=args.models)
+    try:
+        forecasts = forecast(day, settings, engine, models=args.models)
+    except TooEarlyError as exc:
+        print(f"Not forecasting: {exc}")
+        return 1
     plans = plan_dispatch(day, engine)
     report(f"Forecasts for {day}", forecasts)
     report(f"Battery plans for {day}", plans)

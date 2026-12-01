@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import importlib
 import inspect
 import sys
 from collections.abc import Callable, Sequence
@@ -216,6 +217,30 @@ def model_fingerprint(make_model: Callable[[], Forecaster]) -> str:
             names.add(source_module)
     sources = "".join(inspect.getsource(sys.modules[n]) for n in sorted(names))
     return hashlib.sha1((sources + _config(model)).encode()).hexdigest()[:10]
+
+
+#: Modules whose code decides what a model is fed: how features are built, which vintages and
+#: prices count as published at the issue time, and the feature sets.
+FEATURE_MODULES: tuple[str, ...] = (
+    "gb_price_sandbox.features.dataset",
+    "gb_price_sandbox.features.explore",
+    "gb_price_sandbox.features.issue",
+    "gb_price_sandbox.features.sets",
+    "gb_price_sandbox.features.vintage",
+    "gb_price_sandbox.timing",
+)
+
+
+def live_fingerprint(make_model: Callable[[], Forecaster]) -> str:
+    """:func:`model_fingerprint` plus the feature-building code, for the live model registry.
+
+    A live model trained before a change to how its features are built would otherwise keep
+    being fed the new features until its next scheduled refit (training/serving skew). With
+    this as the registry key, any such change makes every live model due for a refit at once.
+    Backtest caches keep using :func:`model_fingerprint`.
+    """
+    sources = "".join(inspect.getsource(importlib.import_module(m)) for m in FEATURE_MODULES)
+    return hashlib.sha1((model_fingerprint(make_model) + sources).encode()).hexdigest()[:10]
 
 
 def backtest_cache_path(

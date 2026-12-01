@@ -2,9 +2,10 @@
 
 Run it daily, before the forecast job: ``python -m gb_price_sandbox.jobs.retrain``. Each model
 is refitted only when its newest version is ``retrain_every_days`` old (the cadence its
-backtest used: weekly for most, every 4 weeks for the slow ones), or when its code or settings
-have changed since that version was trained (a new fingerprint). Otherwise the run is a no-op,
-so running daily, re-running after a failure, and catching up after a missed day are all safe.
+backtest used: weekly for most, every 4 weeks for the slow ones), or when its code, its
+settings or the feature-building code have changed since that version was trained (a new
+:func:`~gb_price_sandbox.backtest.live_fingerprint`). Otherwise the run is a no-op, so running
+daily, re-running after a failure, and catching up after a missed day are all safe.
 
 Training goes through :func:`~gb_price_sandbox.backtest.fit_for_issue`, the same function the
 walk-forward backtest uses, on everything known at the issue time for the next delivery day.
@@ -26,7 +27,7 @@ import pandas as pd
 from sqlalchemy.engine import Engine
 
 from gb_price_sandbox.artifacts import current_git_sha, save_artifact
-from gb_price_sandbox.backtest import fit_for_issue, model_fingerprint, training_mask
+from gb_price_sandbox.backtest import fit_for_issue, live_fingerprint, training_mask
 from gb_price_sandbox.config import Settings, get_settings
 from gb_price_sandbox.db.store import (
     ModelVersion,
@@ -116,7 +117,7 @@ def retrain(
     outcomes = []
     for name in models:
         spec = MODEL_SPECS_BY_NAME[name]
-        fingerprint = model_fingerprint(MODELS[name])
+        fingerprint = live_fingerprint(MODELS[name])
         with engine.connect() as conn:
             latest = latest_model_version(
                 conn, name, fingerprint=fingerprint, trained_through_max=trained_through
