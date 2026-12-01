@@ -1,11 +1,13 @@
 # Build, push and roll out on every push to main (via a Cloud Build trigger on the repo).
-# Updates only the image; every other setting stays as deploy/gcp.sh set it.
+# Updates only the image (and the live job's commit id); every other setting stays as
+# deploy/gcp.sh set it, so run deploy/gcp.sh first. The live job migrates the database itself.
 # Manual run:  gcloud builds submit --config deploy/cloudbuild.yaml .
 substitutions:
   _REGION: europe-west2
   _REPO: apps
   _SERVICE: gb-price-sandbox
   _JOB: gbps-pretrain
+  _LIVE_JOB: gbps-live
 
 steps:
   - name: gcr.io/cloud-builders/docker
@@ -29,6 +31,17 @@ steps:
       - ${_JOB}
       - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
       - --region=${_REGION}
+  # The live job also records which commit it runs as (SHORT_SHA is set on trigger builds).
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - jobs
+      - update
+      - ${_LIVE_JOB}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
+      - --region=${_REGION}
+      - --update-env-vars=GBPS_GIT_SHA=$SHORT_SHA
 
 images:
   - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
