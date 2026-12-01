@@ -134,7 +134,12 @@ def test_build_issue_frame_loads_the_window(monkeypatch):
         return raw[(raw.index >= start) & (raw.index < end)]
 
     monkeypatch.setattr(issue, "assemble_raw", fake_assemble)
-    monkeypatch.setattr(issue, "load_solar_outturn", lambda start, end, settings: solar)
+
+    def fake_solar(start, end, settings):
+        calls["solar_end"] = end
+        return solar
+
+    monkeypatch.setattr(issue, "load_solar_outturn", fake_solar)
     monkeypatch.setattr(
         issue,
         "load_bank_holidays",
@@ -145,3 +150,5 @@ def test_build_issue_frame_loads_the_window(monkeypatch):
     assert calls["window"] == (day - dt.timedelta(days=ISSUE_LOOKBACK_DAYS), day + dt.timedelta(1))
     assert len(issue_rows(frame, day)) == 48
     assert issue_rows(frame, day)["price"].isna().all()
+    # Solar is only requested up to the issue-time cutoff: later outturn doesn't exist yet.
+    assert calls["solar_end"] == published_cutoff(day)
