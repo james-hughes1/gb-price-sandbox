@@ -27,14 +27,24 @@ def _iso(ts: pd.Timestamp) -> str:
 
 
 def fetch_solar_outturn(
-    start: pd.Timestamp, end: pd.Timestamp, settings: Settings, session: JsonSession
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    settings: Settings,
+    session: JsonSession,
+    *,
+    now: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Pull national PV_Live generation for periods starting in ``[start, end)``.
 
     PV_Live labels each half-hour by its *end* time (and both ``start`` and ``end`` query
     bounds are inclusive), so timestamps are moved back 30 minutes to the package's
-    period-start convention.
+    period-start convention. Periods that haven't ended by ``now`` (default: the wall clock)
+    have no outturn yet and aren't requested: PV_Live rejects a range that starts in the future.
     """
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    end = min(end, now.floor(PERIOD))
+    if end <= start:
+        return pd.DataFrame({"solar_mw": []}, index=_EMPTY_INDEX, dtype=float)
     params = {"start": _iso(start + PERIOD), "end": _iso(end)}
     url = f"{settings.pv_live_base_url}/gsp/{NATIONAL}"
     payload = get_json(session, url, params, settings.http_timeout)

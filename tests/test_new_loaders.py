@@ -181,3 +181,17 @@ def test_bank_holidays_cached_and_refetched_when_stale(tmp_path):
 )
 def test_christmas_period(day, expected):
     assert is_christmas_period(day) is expected
+
+
+def test_solar_never_requests_future_periods():
+    session = FakeSession(_pv_handler)
+    now = pd.Timestamp("2024-06-01 12:10", tz="UTC")
+    future = fetch_solar_outturn(
+        now + pd.Timedelta(hours=1), now + pd.Timedelta(days=1), Settings(), session, now=now
+    )
+    assert future.empty and session.calls == []
+    fetch_solar_outturn(
+        now - pd.Timedelta(hours=2), now + pd.Timedelta(days=1), Settings(), session, now=now
+    )
+    # Only periods that have ended: the last one requested ends at 12:00 (PV_Live's end label).
+    assert session.calls[-1][1]["end"] == "2024-06-01T12:00:00"

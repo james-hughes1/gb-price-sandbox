@@ -23,6 +23,7 @@ import datetime as dt
 
 import pandas as pd
 
+from gb_price_sandbox.backtest.walk_forward import HISTORY_DAYS
 from gb_price_sandbox.config import Settings
 from gb_price_sandbox.data.calendar import bank_holiday_dates, load_bank_holidays
 from gb_price_sandbox.data.pv_live import load_solar_outturn
@@ -37,9 +38,10 @@ from gb_price_sandbox.features.explore import VOLATILITY_DAYS, add_exploration_f
 from gb_price_sandbox.features.sets import FEATURE_GROUPS
 from gb_price_sandbox.timing import PERIOD, published_cutoff
 
-#: Days of history before D that the window includes. It must cover the longest price lag and
-#: the D-2 volatility window, plus a week of margin; tests fail if it is too short.
-ISSUE_LOOKBACK_DAYS = max(max(PRICE_LAG_DAYS), VOLATILITY_DAYS + 2) + 7
+#: Days of history before D that the window includes. It must cover the longest price lag, the
+#: D-2 volatility window and the published prices a history model is given, plus a week of
+#: margin; tests fail if it is too short.
+ISSUE_LOOKBACK_DAYS = max(max(PRICE_LAG_DAYS), VOLATILITY_DAYS + 2, HISTORY_DAYS + 1) + 7
 
 #: Every column any model can be given: the core set plus every optional feature group.
 MODEL_INPUT_COLUMNS: tuple[str, ...] = (
@@ -129,7 +131,9 @@ def build_issue_frame(
     end_day = day + dt.timedelta(days=1)
     raw = assemble_raw(start_day, end_day, settings, hour=hour)
     start, end = london_midnight(start_day), london_midnight(end_day)
-    solar = load_solar_outturn(start, end, settings)
+    # Outturn after the issue-time cutoff would be masked anyway, so don't ask for it (on the
+    # live morning it doesn't exist yet).
+    solar = load_solar_outturn(start, min(end, published_cutoff(day, hour)), settings)
     holidays = bank_holiday_dates(load_bank_holidays(settings, until=day))
     return issue_features(raw, day, solar=solar, holidays=holidays, hour=hour)
 
