@@ -190,7 +190,7 @@ def test_force_refits_but_never_duplicates(engine, tmp_path, data):
 
 def test_code_change_triggers_a_refit(engine, tmp_path, data, monkeypatch):
     _run(engine, tmp_path, data)
-    monkeypatch.setattr(job, "model_fingerprint", lambda factory: "changed")
+    monkeypatch.setattr(job, "live_fingerprint", lambda factory: "changed")
     out = _run(engine, tmp_path, data, day=DAY + dt.timedelta(days=1))
     assert out["LEAR"].reason == "no version built from the current code"
 

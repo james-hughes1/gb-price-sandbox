@@ -1,13 +1,14 @@
 """New forecast models: registry, naive baselines, quantile models, time-series models."""
 
 import datetime as dt
+import importlib
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from gb_price_sandbox import app_data
-from gb_price_sandbox.backtest import model_fingerprint, walk_forward
+from gb_price_sandbox.backtest import live_fingerprint, model_fingerprint, walk_forward
 from gb_price_sandbox.features.dataset import FEATURE_COLUMNS
 from gb_price_sandbox.models import (
     FAMILIES,
@@ -82,6 +83,18 @@ def test_fingerprint_tracks_settings_and_is_stable():
     assert model_fingerprint(LightGBMQuantile) != model_fingerprint(tweaked)
     assert model_fingerprint(LightGBMQuantile) == model_fingerprint(LightGBMQuantile)
     assert model_fingerprint(MODELS["LEAR"]) == model_fingerprint(MODELS["LEAR"])
+
+
+def test_live_fingerprint_also_tracks_the_feature_code(monkeypatch):
+    # The module, not the walk_forward function the package re-exports under the same name.
+    wf = importlib.import_module("gb_price_sandbox.backtest.walk_forward")
+    lear = MODELS["LEAR"]
+    before = live_fingerprint(lear)
+    assert before == live_fingerprint(lear) != model_fingerprint(lear)
+    # Pretend the feature code changed: the live fingerprint moves, the backtest one doesn't.
+    monkeypatch.setattr(wf, "FEATURE_MODULES", (*wf.FEATURE_MODULES, "gb_price_sandbox.config"))
+    assert live_fingerprint(lear) != before
+    assert model_fingerprint(lear) == model_fingerprint(MODELS["LEAR"])
 
 
 def test_refit_interval_is_part_of_the_cache_key(tmp_path, data):

@@ -115,7 +115,7 @@ def latest_model_version(
         conn: Open connection.
         model_name: Model to look up.
         fingerprint: Only consider versions built from this code and settings
-            (:func:`~gb_price_sandbox.backtest.model_fingerprint`).
+            (:func:`~gb_price_sandbox.backtest.live_fingerprint`).
         trained_through_max: Only consider versions trained on data up to this day. A backfill
             for delivery day D passes D - 2, to use the model that was current at the time.
     """

@@ -39,7 +39,7 @@ model_versions = sa.Table(
     metadata,
     sa.Column("id", sa.Integer, sa.Identity(), primary_key=True),
     sa.Column("model_name", sa.Text, nullable=False),
-    # Hash of the model's code and settings (backtest.model_fingerprint).
+    # Hash of the model's code and settings and the feature code (backtest.live_fingerprint).
     sa.Column("fingerprint", sa.Text, nullable=False),
     # Last delivery day whose prices were in the training data.
     sa.Column("trained_through", sa.Date, nullable=False),
