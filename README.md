@@ -107,14 +107,28 @@ The steps, each safe to re-run:
 | `setup` | Enables APIs; creates the bucket, a runtime service account and the image repository; grants permissions |
 | `secret` | Prompts for the Postgres URL and stores it in Secret Manager, readable only by the runtime account |
 | `seed` | Uploads your local `data/` cache to the bucket, so nothing is re-downloaded |
-| `build` | Builds the image with Cloud Build |
+| `build` | Builds the image with Cloud Build, tagged with the commit (and `latest`) |
 | `service` | Deploys the app (scale to zero, at most one instance) and prints its URL |
 | `job` | Deploys the daily pretrain job and runs it once |
 | `live` | Deploys the daily live job (it migrates the database before each run). Run it once by hand after 10:00 London; before then it refuses to forecast |
 | `schedule` | Creates the daily triggers for both jobs |
+| `trigger` | Connects GitHub and creates a Cloud Build trigger, so every push to `main` deploys (run it twice the first time: the first run prints a link to authorise GitHub) |
+| `images` | Lists the deployable images, one per commit, newest first |
+| `rollback` | `TAG=<commit> deploy/gcp.sh rollback` points the app and both jobs back at an older image in seconds |
 
-Shipping new code afterwards: `PROJECT=my-project deploy/gcp.sh build service job live`, or connect a
-Cloud Build trigger on pushes to `main` using `deploy/cloudbuild.yaml`. Settings (`REGION`,
+### Shipping changes
+
+Work on `dev`, open a pull request to `main` (CI runs on it), and merge: the trigger then builds
+the image, tags it with the commit and rolls it out (`deploy/cloudbuild.yaml`). To ship the
+checked-out code by hand instead: `PROJECT=my-project deploy/gcp.sh build service job live`.
+
+Each image is tagged with its commit, so the live job records exactly which code made each
+forecast, and a bad deploy is undone by pointing back at the previous tag, with no rebuild. The
+image repository keeps the 10 newest images and deletes older ones after a week
+(`deploy/cleanup-policy.json`), so storage stays within the free tier. Rollbacks don't undo
+database migrations, which is safe while migrations only add tables and columns.
+
+Settings (`REGION`,
 `BUCKET`, `PUBLIC`, `MAX_INSTANCES`, ...) are environment variables at the top of
 `deploy/gcp.sh`. `PUBLIC=false` keeps the app private, e.g. behind Identity-Aware Proxy; worth
 it before sharing widely, since anyone can press Train in the Forecast sandbox.
