@@ -1,7 +1,8 @@
 # The whole live stack on your machine, built from the same image Cloud Run runs:
 #
 #   docker compose up --build              # Postgres, migrations, then the app on :8501
-#   docker compose run --rm daily          # the daily job: retrain, forecast tomorrow, plan
+#   docker compose run --rm daily          # the daily job: retrain, forecast tomorrow, plan,
+#                                          # score yesterday
 #   docker compose run --rm daily --day 2026-11-20   # or forecast a past day
 #   docker compose down                    # stop (add -v to also wipe the local database)
 #

@@ -2,7 +2,7 @@
 # Deploy the GB Power Price Sandbox to Google Cloud Run, set up to cost as little as possible:
 # the app scales to zero when idle (slower first load, nothing billed in between).
 #
-#   Cloud Scheduler (10:15 London) -> Cloud Run Job (live: retrain, forecast, plan) --> Postgres
+#   Cloud Scheduler (10:15 London) -> Cloud Run Job (live: retrain, forecast, plan, score) --> Postgres
 #   Cloud Scheduler (10:45 London) -> Cloud Run Job (pretrain) --writes--> GCS bucket
 #   Users -> Cloud Run Service (Streamlit) <--reads-- bucket (mounted at /app/data) and Postgres
 #
