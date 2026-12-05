@@ -222,8 +222,26 @@ def read_predictions(
         Columns ``model_name``, ``model_version_id``, ``issued_at``, ``period_start`` (tz-aware
         UTC) and the quantile columns (NULL as NaN), sorted by model then period.
     """
+    frame = read_predictions_between(conn, delivery_day, delivery_day, model_names)
+    return frame.drop(columns="delivery_day")
+
+
+def read_predictions_between(
+    conn: Connection,
+    first_day: dt.date,
+    last_day: dt.date,
+    model_names: list[str] | None = None,
+) -> pd.DataFrame:
+    """Every stored forecast for delivery days ``first_day`` to ``last_day`` inclusive.
+
+    Returns:
+        Columns ``delivery_day``, ``model_name``, ``model_version_id``, ``issued_at``,
+        ``period_start`` (tz-aware UTC) and the quantile columns (NULL as NaN), sorted by model
+        then period.
+    """
     query = (
         sa.select(
+            forecast_runs.c.delivery_day,
             forecast_runs.c.model_name,
             forecast_runs.c.model_version_id,
             forecast_runs.c.issued_at,
@@ -231,12 +249,19 @@ def read_predictions(
             *(predictions.c[col] for col in QUANTILE_COLUMNS),
         )
         .join(predictions, predictions.c.run_id == forecast_runs.c.id)
-        .where(forecast_runs.c.delivery_day == delivery_day)
+        .where(forecast_runs.c.delivery_day.between(first_day, last_day))
         .order_by(forecast_runs.c.model_name, predictions.c.period_start)
     )
     if model_names is not None:
         query = query.where(forecast_runs.c.model_name.in_(model_names))
-    columns = ["model_name", "model_version_id", "issued_at", "period_start", *QUANTILE_COLUMNS]
+    columns = [
+        "delivery_day",
+        "model_name",
+        "model_version_id",
+        "issued_at",
+        "period_start",
+        *QUANTILE_COLUMNS,
+    ]
     frame = pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
     for col in ("issued_at", "period_start"):
         frame[col] = pd.to_datetime(frame[col], utc=True)
@@ -411,11 +436,23 @@ def read_realised_prices(conn: Connection, delivery_day: dt.date) -> pd.Series:
         Series indexed by all of the day's period starts (UTC; 46, 48 or 50), NaN where no price
         is stored or nothing traded.
     """
-    periods = day_periods(delivery_day)
+    return read_realised_prices_between(conn, delivery_day, delivery_day)
+
+
+def read_realised_prices_between(
+    conn: Connection, first_day: dt.date, last_day: dt.date
+) -> pd.Series:
+    """Realised price of every period of delivery days ``first_day`` to ``last_day`` inclusive.
+
+    Returns:
+        Series named ``price``, indexed by every period start of those days (UTC), NaN where no
+        price is stored or nothing traded.
+    """
+    first, last = day_periods(first_day)[0], day_periods(last_day)[-1]
+    periods = pd.date_range(first, last, freq="30min")
     rows = conn.execute(
         sa.select(realised_prices.c.period_start, realised_prices.c.price).where(
-            realised_prices.c.period_start >= periods[0].to_pydatetime(),
-            realised_prices.c.period_start <= periods[-1].to_pydatetime(),
+            realised_prices.c.period_start.between(first.to_pydatetime(), last.to_pydatetime())
         )
     ).all()
     stored = pd.Series(
@@ -513,16 +550,19 @@ def read_scores(conn: Connection) -> pd.DataFrame:
 
     Returns:
         One row per (run, plan): ``delivery_day``, ``model_name``, ``model_version_id``,
-        ``periods``, ``mae``, ``rmse``, ``pinball``, ``crps``, ``coverage``, ``battery`` (dict or
-        None), ``expected_revenue``, ``realised_revenue``, ``perfect_revenue``, ``capture_rate``
-        and ``cycles`` (NaN where the plan is missing, unscored or couldn't be settled), sorted
-        by day then model.
+        ``issued_at`` (nominal issue time) and ``created_at`` (when the forecast was actually
+        stored; both tz-aware UTC), ``periods``, ``mae``, ``rmse``, ``pinball``, ``crps``,
+        ``coverage``, ``battery`` (dict or None), ``expected_revenue``, ``realised_revenue``,
+        ``perfect_revenue``, ``capture_rate`` and ``cycles`` (NaN where the plan is missing,
+        unscored or couldn't be settled), sorted by day then model.
     """
     query = (
         sa.select(
             forecast_runs.c.delivery_day,
             forecast_runs.c.model_name,
             forecast_runs.c.model_version_id,
+            forecast_runs.c.issued_at,
+            forecast_runs.c.created_at,
             forecast_scores.c.periods,
             forecast_scores.c.mae,
             forecast_scores.c.rmse,
@@ -545,6 +585,8 @@ def read_scores(conn: Connection) -> pd.DataFrame:
         "delivery_day",
         "model_name",
         "model_version_id",
+        "issued_at",
+        "created_at",
         "periods",
         "mae",
         "rmse",
@@ -559,6 +601,38 @@ def read_scores(conn: Connection) -> pd.DataFrame:
         "cycles",
     ]
     frame = pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
-    numeric = [c for c in columns[3:] if c != "battery"]
+    for col in ("issued_at", "created_at"):
+        frame[col] = pd.to_datetime(frame[col], utc=True)
+    numeric = [c for c in columns[5:] if c != "battery"]
     frame[numeric] = frame[numeric].astype(float)
     return frame
+
+
+@dataclass(frozen=True)
+class LatestForecast:
+    """The most recently stored forecast run."""
+
+    delivery_day: dt.date
+    issued_at: pd.Timestamp
+    created_at: pd.Timestamp
+
+
+def latest_forecast(conn: Connection) -> LatestForecast | None:
+    """The forecast run stored most recently, or ``None`` if there are none.
+
+    Its ``created_at`` is when the daily job last stored a forecast: the pipeline's heartbeat.
+    """
+    row = conn.execute(
+        sa.select(
+            forecast_runs.c.delivery_day, forecast_runs.c.issued_at, forecast_runs.c.created_at
+        )
+        .order_by(forecast_runs.c.created_at.desc(), forecast_runs.c.id.desc())
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    return LatestForecast(
+        row.delivery_day,
+        pd.Timestamp(row.issued_at).tz_convert("UTC"),
+        pd.Timestamp(row.created_at).tz_convert("UTC"),
+    )

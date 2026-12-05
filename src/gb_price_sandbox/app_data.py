@@ -6,6 +6,7 @@ can wrap them in ``st.cache_data``.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import functools
 from collections.abc import Callable
@@ -15,26 +16,33 @@ import pandas as pd
 import requests
 from sqlalchemy.engine import Engine
 
+from gb_price_sandbox import track_record as tr
 from gb_price_sandbox.backtest import (
     backtest_cache_path,
     cached_walk_forward,
     leaderboard,
 )
+from gb_price_sandbox.backtest.evaluate import METRICS
 from gb_price_sandbox.config import get_settings
 from gb_price_sandbox.data.calendar import bank_holiday_dates, load_bank_holidays
 from gb_price_sandbox.data.open_meteo import load_weather
 from gb_price_sandbox.data.pv_live import load_solar_outturn
 from gb_price_sandbox.db.store import (
     DatabaseNotConfiguredError,
+    LatestForecast,
     forecast_days,
+    latest_forecast,
     make_engine,
     read_dispatch,
     read_predictions,
+    read_predictions_between,
+    read_realised_prices_between,
+    read_scores,
 )
 from gb_price_sandbox.features import explore
 from gb_price_sandbox.features.dataset import STUDY_START, build_dataset, london_midnight
 from gb_price_sandbox.features.sets import CORE, FEATURE_GROUPS, FeatureSet
-from gb_price_sandbox.jobs.forecast import CHAMPION
+from gb_price_sandbox.jobs.forecast import CHAMPION, LIVE_BATTERY
 from gb_price_sandbox.models import (
     DEFAULT_MODELS,
     FAMILIES,
@@ -45,7 +53,7 @@ from gb_price_sandbox.models import (
 )
 from gb_price_sandbox.optimise import PERFECT_FORESIGHT, BatterySpec, battery_backtest
 from gb_price_sandbox.pretrained import Pretrained, load_pretrained
-from gb_price_sandbox.timing import LONDON, PERIOD_HOURS
+from gb_price_sandbox.timing import LONDON, PERIOD_HOURS, delivery_day
 from gb_price_sandbox.viz.theme import ACTUAL, entity_colors
 
 #: First delivery day forecast in backtests. 2022 is the initial training year.
@@ -626,3 +634,140 @@ def live_day(day: dt.date) -> LiveDay:
         forecasts = read_predictions(conn, day)
         dispatch = read_dispatch(conn, day)
     return LiveDay(day, forecasts, dispatch, CHAMPION, forecasts["issued_at"].min())
+
+
+# --- Track record tab ------------------------------------------------------------------------
+
+#: Accuracy metrics the Track record can chart, with the backtest leaderboard's descriptions.
+ACCURACY_METRICS: dict[str, str] = {name: METRICS[name] for name in tr.DAILY_METRICS}
+
+#: The daily job runs every 24 hours, so a newest forecast older than this means it missed a run.
+STALE_AFTER = pd.Timedelta(hours=26)
+
+
+@dataclass(frozen=True)
+class TrackRecord:
+    """Everything the Track record tab shows: live scores rolled up since go-live."""
+
+    daily: pd.DataFrame
+    leaderboard: pd.DataFrame
+    capture: pd.DataFrame
+    cumulative: pd.DataFrame
+    champion: str
+    latest: LatestForecast | None
+    #: Days with only backfilled forecasts, left out unless asked for.
+    backfilled_days: int
+
+    @property
+    def days(self) -> list[dt.date]:
+        """Delivery days with at least one scored forecast, oldest first."""
+        return sorted(self.daily["delivery_day"].unique())
+
+    def daily_metric(self, metric: str) -> pd.DataFrame:
+        """One accuracy metric per model, day by day (a key of :data:`ACCURACY_METRICS`)."""
+        return tr.daily_metric(self.daily, metric)
+
+    def daily_table(self) -> pd.DataFrame:
+        """One row per (day, model) for the table view, newest day first."""
+        d = self.daily
+        return (
+            pd.DataFrame(
+                {
+                    "Day": d["delivery_day"],
+                    "Model": d["model_name"],
+                    "MAE (£/MWh)": d["mae"],
+                    "Coverage 80%": d["coverage"],
+                    "Plan expected (£)": d["expected_revenue"],
+                    "Earned (£)": d["realised_revenue"],
+                    "Perfect foresight (£)": d["perfect_revenue"],
+                    "Capture rate": d["capture_rate"],
+                }
+            )
+            .sort_values(["Day", "Model"], ascending=[False, True])
+            .reset_index(drop=True)
+        )
+
+
+def track_record(include_backfill: bool = False) -> TrackRecord:
+    """Live scores for the reference battery, rolled up since go-live.
+
+    Args:
+        include_backfill: Also count forecasts stored after their delivery day began
+            (see :func:`~gb_price_sandbox.track_record.is_live`).
+    """
+    with live_engine().connect() as conn:
+        scores = read_scores(conn)
+        latest = latest_forecast(conn)
+    live = tr.is_live(scores)
+    # Days whose every forecast was backfilled: they vanish from the record unless included.
+    backfilled = len(set(scores.loc[~live, "delivery_day"]) - set(scores.loc[live, "delivery_day"]))
+    if not include_backfill:
+        scores = scores[live]
+    daily = tr.for_battery(scores, dataclasses.asdict(LIVE_BATTERY))
+    return TrackRecord(
+        daily=daily,
+        leaderboard=tr.forecast_leaderboard(daily),
+        capture=tr.capture_table(daily),
+        cumulative=tr.cumulative_revenue(daily),
+        champion=CHAMPION,
+        latest=latest,
+        backfilled_days=backfilled,
+    )
+
+
+def forecast_is_stale(latest: LatestForecast | None, now: pd.Timestamp | None = None) -> bool:
+    """Whether the newest stored forecast is older than :data:`STALE_AFTER` (a missed run)."""
+    if latest is None:
+        return False
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    return now - latest.created_at > STALE_AFTER
+
+
+@dataclass(frozen=True)
+class PriceRecord:
+    """Real half-hourly prices and every live forecast of them, over the track record's days."""
+
+    realised: pd.Series
+    forecasts: pd.DataFrame
+
+    @property
+    def models(self) -> list[str]:
+        """Models with forecasts, the champion first."""
+        names = sorted(self.forecasts["model_name"].unique())
+        return sorted(names, key=lambda n: n != CHAMPION)
+
+    def daily(self) -> pd.DataFrame:
+        """Each day's spread of real and forecast prices.
+
+        See :func:`~gb_price_sandbox.track_record.daily_price_summary`.
+        """
+        return tr.daily_price_summary(self.realised, self.forecasts, ACTUAL)
+
+    @property
+    def peak(self) -> pd.Timestamp | None:
+        """Start (UTC) of the most expensive half-hour, or ``None``."""
+        return tr.peak_period(self.realised)
+
+    def day(self, day: dt.date) -> tuple[pd.DataFrame, pd.Series]:
+        """Every model's forecast for ``day``, and the day's real prices."""
+        realised = self.realised[delivery_day(self.realised.index) == day]
+        return self.forecasts[self.forecasts["delivery_day"] == day], realised
+
+    def forecast_at(self, period: pd.Timestamp, model: str) -> pd.Series | None:
+        """``model``'s q10, q50 and q90 for the half-hour starting ``period``, if it has one."""
+        f = self.forecasts
+        rows = f[(f["model_name"] == model) & (f["period_start"] == period)]
+        return rows.iloc[0][["q10", "q50", "q90"]] if len(rows) else None
+
+
+def price_record(days: tuple[dt.date, ...]) -> PriceRecord:
+    """Real prices and live forecasts for ``days`` (the track record's days)."""
+    if not days:
+        return PriceRecord(pd.Series(dtype=float), pd.DataFrame(columns=["delivery_day"]))
+    with live_engine().connect() as conn:
+        realised = read_realised_prices_between(conn, min(days), max(days))
+        forecasts = read_predictions_between(conn, min(days), max(days))
+    keep = set(days)  # backfilled days between them stay out unless the record includes them
+    realised = realised[[d in keep for d in delivery_day(realised.index)]]
+    forecasts = forecasts[forecasts["delivery_day"].isin(keep)]
+    return PriceRecord(realised, forecasts.reset_index(drop=True))

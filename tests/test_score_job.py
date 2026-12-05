@@ -268,3 +268,52 @@ def test_daily_job_scores_even_when_too_early_to_forecast(monkeypatch, too_early
 
     assert daily.main(["--day", "2024-03-21"]) == (1 if too_early else 0)
     assert calls == ["forecast", "plan", "score"]
+
+
+# --- the app's track record reads the scores -------------------------------------------------
+
+
+def test_app_track_record(engine, settings, data, forecast_and_plans, monkeypatch):
+    from gb_price_sandbox import app_data
+
+    _score(engine, settings, FakeElexon(data))
+    monkeypatch.setattr(app_data, "live_engine", lambda: engine)
+
+    # These forecasts for 2024 were stored today, so they count as backfilled, not live.
+    live_only = app_data.track_record()
+    assert live_only.days == [] and live_only.backfilled_days == 1
+    assert live_only.latest.delivery_day == DAY
+
+    record = app_data.track_record(include_backfill=True)
+    assert record.days == [DAY]
+    assert set(record.leaderboard.index) == set(FAST)
+    with engine.connect() as conn:
+        stored = read_scores(conn).set_index("model_name")
+    for name in FAST:
+        assert record.capture.loc[name, "Capture rate"] == pytest.approx(
+            stored.loc[name, "capture_rate"]
+        )
+        assert record.leaderboard.loc[name, "MAE"] == pytest.approx(stored.loc[name, "mae"])
+    assert record.cumulative.loc[DAY, "Perfect foresight"] == pytest.approx(
+        stored["perfect_revenue"].iloc[0]
+    )
+    assert len(record.daily_table()) == len(FAST)
+
+
+def test_app_price_record(engine, settings, data, forecast_and_plans, monkeypatch):
+    from gb_price_sandbox import app_data
+
+    _score(engine, settings, FakeElexon(data))
+    monkeypatch.setattr(app_data, "live_engine", lambda: engine)
+    prices = app_data.price_record((DAY,))
+    actual = data.loc[day_periods(DAY), "price"]
+    np.testing.assert_allclose(prices.realised, actual)
+    assert prices.peak == actual.idxmax()
+    assert set(prices.models) == set(FAST)
+    forecasts, realised = prices.day(DAY)
+    assert len(forecasts) == 48 * len(FAST) and len(realised) == 48
+    at_peak = prices.forecast_at(prices.peak, "LEAR")
+    assert at_peak["q10"] <= at_peak["q50"] <= at_peak["q90"]
+    daily = prices.daily().set_index("source")
+    assert daily.loc["Actual", "high"] == pytest.approx(actual.max())
+    assert app_data.price_record(()).peak is None

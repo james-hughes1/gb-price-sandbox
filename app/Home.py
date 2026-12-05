@@ -22,6 +22,8 @@ Use the sidebar to explore:
 4. **Battery optimiser**: perfect-foresight vs forecast-driven dispatch.
 5. **Live forecast**: tomorrow's forecasts from each live model, made each morning, and
    the battery plan each one implies.
-6. **Scenarios**: illustrative gas shocks and weather-year resampling.
+6. **Track record**: how the live forecasts have done since go-live: accuracy, revenue and
+   capture rate, scored each morning against the real prices.
+7. **Scenarios**: illustrative gas shocks and weather-year resampling.
 """
 )
