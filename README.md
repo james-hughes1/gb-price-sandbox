@@ -58,23 +58,32 @@ afterwards).
 ### Full live stack locally (Docker Compose)
 
 `compose.yaml` runs what production runs, from the same image: Postgres, the migrations, the app,
-and the daily live job (retrain what's due, forecast tomorrow, plan the battery).
+and the daily live job (retrain what's due, forecast tomorrow, plan the battery, score yesterday).
 
 ```bash
 docker compose up --build               # Postgres, migrations, then the app on localhost:8501
 docker compose run --rm daily           # the daily job (after 10:00 London, for tomorrow)
 docker compose run --rm daily --day 2026-11-20   # or a past day
+docker compose run --rm --entrypoint python daily -m gb_price_sandbox.jobs.score  # scoring only
 docker compose down -v                  # stop and wipe the local database
 ```
 
 The local database is a rehearsal: only the production database is the live track record. The
 first run of the daily job trains every live model, so it takes a few minutes.
 
+The scoring step fetches the realised Market Index Price for every past day that has a forecast
+but no score yet, then stores each model's MAE, RMSE, pinball loss, CRPS and q10–q90 coverage
+(the backtest leaderboard's own code). It settles each battery plan at the realised prices and
+divides by perfect-foresight revenue to give the **live capture rate**. A day with unpriced
+periods (about 1% of days: nothing traded) waits two days for late data, then is scored without
+a capture rate, since the plan can't be settled; the backtest skips such days too. Scores are
+written once: if Elexon later revises a price, the stored scores keep the value seen at the time.
+
 ### Deploy to Google Cloud
 
 Cloud Run, set up for minimum cost: the app scales to zero when idle (so the first visit after a
 quiet spell is slower). Two scheduled Cloud Run Jobs run each morning: the live job (retrain
-what's due, forecast tomorrow, plan the battery) at 10:15 London time, writing to Postgres, and
+what's due, forecast tomorrow, plan the battery, score yesterday) at 10:15 London time, writing to Postgres, and
 the Battery page's pretrain at 10:45. Everything shares a Cloud Storage bucket mounted at
 `/app/data`. The database URL lives in Secret Manager.
 
@@ -98,14 +107,28 @@ The steps, each safe to re-run:
 | `setup` | Enables APIs; creates the bucket, a runtime service account and the image repository; grants permissions |
 | `secret` | Prompts for the Postgres URL and stores it in Secret Manager, readable only by the runtime account |
 | `seed` | Uploads your local `data/` cache to the bucket, so nothing is re-downloaded |
-| `build` | Builds the image with Cloud Build |
+| `build` | Builds the image with Cloud Build, tagged with the commit (and `latest`) |
 | `service` | Deploys the app (scale to zero, at most one instance) and prints its URL |
 | `job` | Deploys the daily pretrain job and runs it once |
 | `live` | Deploys the daily live job (it migrates the database before each run). Run it once by hand after 10:00 London; before then it refuses to forecast |
 | `schedule` | Creates the daily triggers for both jobs |
+| `trigger` | Connects GitHub and creates a Cloud Build trigger, so every push to `main` deploys (run it twice the first time: the first run prints a link to authorise GitHub) |
+| `images` | Lists the deployable images, one per commit, newest first |
+| `rollback` | `TAG=<commit> deploy/gcp.sh rollback` points the app and both jobs back at an older image in seconds |
 
-Shipping new code afterwards: `PROJECT=my-project deploy/gcp.sh build service job live`, or connect a
-Cloud Build trigger on pushes to `main` using `deploy/cloudbuild.yaml`. Settings (`REGION`,
+### Shipping changes
+
+Work on `dev`, open a pull request to `main` (CI runs on it), and merge: the trigger then builds
+the image, tags it with the commit and rolls it out (`deploy/cloudbuild.yaml`). To ship the
+checked-out code by hand instead: `PROJECT=my-project deploy/gcp.sh build service job live`.
+
+Each image is tagged with its commit, so the live job records exactly which code made each
+forecast, and a bad deploy is undone by pointing back at the previous tag, with no rebuild. The
+image repository keeps the 10 newest images and deletes older ones after a week
+(`deploy/cleanup-policy.json`), so storage stays within the free tier. Rollbacks don't undo
+database migrations, which is safe while migrations only add tables and columns.
+
+Settings (`REGION`,
 `BUCKET`, `PUBLIC`, `MAX_INSTANCES`, ...) are environment variables at the top of
 `deploy/gcp.sh`. `PUBLIC=false` keeps the app private, e.g. behind Identity-Aware Proxy; worth
 it before sharing widely, since anyone can press Train in the Forecast sandbox.

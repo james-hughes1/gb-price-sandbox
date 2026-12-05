@@ -59,6 +59,7 @@ def _clean(request):
         with request.getfixturevalue("engine").begin() as conn:
             conn.execute(
                 sa.text(
-                    "TRUNCATE predictions, forecast_runs, model_versions RESTART IDENTITY CASCADE"
+                    "TRUNCATE predictions, forecast_runs, model_versions, realised_prices"
+                    " RESTART IDENTITY CASCADE"
                 )
             )

@@ -1,47 +1,64 @@
-# Build, push and roll out on every push to main (via a Cloud Build trigger on the repo).
+# Continuous deployment: build, push and roll out on every push to main.
+#
+# Run by the Cloud Build trigger that `deploy/gcp.sh trigger` creates. Only trigger builds set
+# SHORT_SHA, so this file isn't meant for `gcloud builds submit`: deploy by hand with
+# `deploy/gcp.sh build service job live` instead.
+#
+# Each image is tagged with its commit (e.g. :ceddaf5) as well as :latest, and the app and jobs
+# are pointed at the commit tag. So every deploy is traceable to a commit, and rolling back is
+# `TAG=<older commit> deploy/gcp.sh rollback`, which takes seconds and rebuilds nothing.
+#
 # Updates only the image (and the live job's commit id); every other setting stays as
 # deploy/gcp.sh set it, so run deploy/gcp.sh first. The live job migrates the database itself.
-# Manual run:  gcloud builds submit --config deploy/cloudbuild.yaml .
 substitutions:
   _REGION: europe-west2
   _REPO: apps
   _SERVICE: gb-price-sandbox
   _JOB: gbps-pretrain
   _LIVE_JOB: gbps-live
+  _IMAGE: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/gb-price-sandbox
+
+options:
+  # Lets user-defined substitutions (_IMAGE) refer to others.
+  dynamicSubstitutions: true
+  # Required when the trigger runs as a chosen service account; logs go to Cloud Logging.
+  logging: CLOUD_LOGGING_ONLY
 
 steps:
-  - name: gcr.io/cloud-builders/docker
-    args: ["build", "-t", "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest", "."]
-  - name: gcr.io/cloud-builders/docker
-    args: ["push", "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest"]
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "${_IMAGE}:${SHORT_SHA}", "-t", "${_IMAGE}:latest", "."]
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "--all-tags", "${_IMAGE}"]
+  - id: deploy-app
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
     args:
       - run
       - deploy
       - ${_SERVICE}
-      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
+      - --image=${_IMAGE}:${SHORT_SHA}
       - --region=${_REGION}
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+  - id: update-pretrain-job
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
     args:
       - run
       - jobs
       - update
       - ${_JOB}
-      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
+      - --image=${_IMAGE}:${SHORT_SHA}
       - --region=${_REGION}
-  # The live job also records which commit it runs as (SHORT_SHA is set on trigger builds).
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+  # The live job also records which commit it runs as, in the model registry.
+  - id: update-live-job
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
     args:
       - run
       - jobs
       - update
       - ${_LIVE_JOB}
-      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
+      - --image=${_IMAGE}:${SHORT_SHA}
       - --region=${_REGION}
-      - --update-env-vars=GBPS_GIT_SHA=$SHORT_SHA
-
-images:
-  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/gb-price-sandbox:latest
+      - --update-env-vars=GBPS_GIT_SHA=${SHORT_SHA}

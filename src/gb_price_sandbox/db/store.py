@@ -28,9 +28,12 @@ from gb_price_sandbox.config import Settings
 from gb_price_sandbox.db.schema import (
     dispatch_periods,
     dispatch_plans,
+    dispatch_scores,
     forecast_runs,
+    forecast_scores,
     model_versions,
     predictions,
+    realised_prices,
 )
 from gb_price_sandbox.models.base import QUANTILE_COLUMNS
 from gb_price_sandbox.timing import day_periods, ensure_utc_index, issue_time
@@ -353,4 +356,209 @@ def read_dispatch(conn: Connection, delivery_day: dt.date) -> pd.DataFrame:
     ]
     frame = pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
     frame["period_start"] = pd.to_datetime(frame["period_start"], utc=True)
+    return frame
+
+
+# --- outcomes: realised prices and scores ----------------------------------------------------
+
+
+def write_realised_prices(conn: Connection, prices: pd.DataFrame) -> int:
+    """Store published Market Index Prices, updating any that changed since the last fetch.
+
+    Args:
+        conn: Open connection.
+        prices: Frame indexed by period start (UTC) with ``price`` (NaN when nothing traded)
+            and ``volume`` columns, as from
+            :func:`~gb_price_sandbox.data.elexon.fetch_market_index_price`.
+
+    Returns:
+        Rows inserted or changed (0 if every value was already stored).
+    """
+    if prices.empty:
+        return 0
+    index = ensure_utc_index(prices.index)
+    rows = [
+        {
+            "period_start": start.to_pydatetime(),
+            "price": _float_or_none(price),
+            "volume_mwh": _float_or_none(volume),
+        }
+        for start, price, volume in zip(index, prices["price"], prices["volume"], strict=True)
+    ]
+    stmt = pg_insert(realised_prices)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["period_start"],
+        set_={
+            "price": stmt.excluded.price,
+            "volume_mwh": stmt.excluded.volume_mwh,
+            "fetched_at": sa.func.now(),
+        },
+        # Only touch rows whose values changed, so fetched_at says when a value last changed
+        # and the returned count means something.
+        where=sa.or_(
+            realised_prices.c.price.is_distinct_from(stmt.excluded.price),
+            realised_prices.c.volume_mwh.is_distinct_from(stmt.excluded.volume_mwh),
+        ),
+    )
+    # Counted from RETURNING: a multi-row execute doesn't report a reliable rowcount.
+    return len(conn.execute(stmt.returning(realised_prices.c.period_start), rows).all())
+
+
+def read_realised_prices(conn: Connection, delivery_day: dt.date) -> pd.Series:
+    """Realised price of every period of ``delivery_day``.
+
+    Returns:
+        Series indexed by all of the day's period starts (UTC; 46, 48 or 50), NaN where no price
+        is stored or nothing traded.
+    """
+    periods = day_periods(delivery_day)
+    rows = conn.execute(
+        sa.select(realised_prices.c.period_start, realised_prices.c.price).where(
+            realised_prices.c.period_start >= periods[0].to_pydatetime(),
+            realised_prices.c.period_start <= periods[-1].to_pydatetime(),
+        )
+    ).all()
+    stored = pd.Series(
+        {pd.Timestamp(start).tz_convert("UTC"): price for start, price in rows}, dtype=float
+    )
+    return stored.reindex(periods).rename("price")
+
+
+def pending_scores(conn: Connection, through: dt.date) -> pd.DataFrame:
+    """Forecast runs and dispatch plans for days up to ``through`` that have no score yet.
+
+    Returns:
+        One row per (run, plan) still to score, with columns ``delivery_day``, ``model_name``,
+        ``run_id``, ``run_scored`` (bool), ``plan_id`` (NaN if the run has no plan) and
+        ``battery`` (dict or None), sorted by day then model. A run with a score whose plans
+        all have scores doesn't appear.
+    """
+    run_scored = forecast_scores.c.forecast_run_id.is_not(None)
+    query = (
+        sa.select(
+            forecast_runs.c.delivery_day,
+            forecast_runs.c.model_name,
+            forecast_runs.c.id.label("run_id"),
+            run_scored.label("run_scored"),
+            dispatch_plans.c.id.label("plan_id"),
+            dispatch_plans.c.battery,
+        )
+        .outerjoin(forecast_scores, forecast_scores.c.forecast_run_id == forecast_runs.c.id)
+        .outerjoin(dispatch_plans, dispatch_plans.c.forecast_run_id == forecast_runs.c.id)
+        .outerjoin(dispatch_scores, dispatch_scores.c.plan_id == dispatch_plans.c.id)
+        .where(
+            forecast_runs.c.delivery_day <= through,
+            sa.or_(
+                ~run_scored,
+                sa.and_(dispatch_plans.c.id.is_not(None), dispatch_scores.c.plan_id.is_(None)),
+            ),
+        )
+        .order_by(forecast_runs.c.delivery_day, forecast_runs.c.model_name, dispatch_plans.c.id)
+    )
+    columns = ["delivery_day", "model_name", "run_id", "run_scored", "plan_id", "battery"]
+    return pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
+
+
+def write_forecast_score(conn: Connection, forecast_run_id: int, scores: dict[str, float]) -> bool:
+    """Store a forecast run's scores, unless it already has some.
+
+    Args:
+        conn: Open connection.
+        forecast_run_id: The run scored.
+        scores: ``periods``, ``mae``, ``rmse``, ``pinball``, ``crps`` and ``coverage``.
+
+    Returns:
+        Whether a row was written (``False``: the run was already scored).
+    """
+    written = conn.execute(
+        pg_insert(forecast_scores)
+        .values(forecast_run_id=forecast_run_id, **scores)
+        .on_conflict_do_nothing(index_elements=["forecast_run_id"])
+        .returning(forecast_scores.c.forecast_run_id)
+    ).scalar_one_or_none()
+    return written is not None
+
+
+def write_dispatch_score(
+    conn: Connection,
+    plan_id: int,
+    *,
+    realised_revenue: float | None,
+    perfect_revenue: float | None,
+    capture_rate: float | None,
+    cycles: float,
+) -> bool:
+    """Store what a dispatch plan earned, unless it is already scored.
+
+    Returns:
+        Whether a row was written (``False``: the plan was already scored).
+    """
+    written = conn.execute(
+        pg_insert(dispatch_scores)
+        .values(
+            plan_id=plan_id,
+            realised_revenue=realised_revenue,
+            perfect_revenue=perfect_revenue,
+            capture_rate=capture_rate,
+            cycles=cycles,
+        )
+        .on_conflict_do_nothing(index_elements=["plan_id"])
+        .returning(dispatch_scores.c.plan_id)
+    ).scalar_one_or_none()
+    return written is not None
+
+
+def read_scores(conn: Connection) -> pd.DataFrame:
+    """Every scored forecast run, with its dispatch plan's score where there is one.
+
+    Returns:
+        One row per (run, plan): ``delivery_day``, ``model_name``, ``model_version_id``,
+        ``periods``, ``mae``, ``rmse``, ``pinball``, ``crps``, ``coverage``, ``battery`` (dict or
+        None), ``expected_revenue``, ``realised_revenue``, ``perfect_revenue``, ``capture_rate``
+        and ``cycles`` (NaN where the plan is missing, unscored or couldn't be settled), sorted
+        by day then model.
+    """
+    query = (
+        sa.select(
+            forecast_runs.c.delivery_day,
+            forecast_runs.c.model_name,
+            forecast_runs.c.model_version_id,
+            forecast_scores.c.periods,
+            forecast_scores.c.mae,
+            forecast_scores.c.rmse,
+            forecast_scores.c.pinball,
+            forecast_scores.c.crps,
+            forecast_scores.c.coverage,
+            dispatch_plans.c.battery,
+            dispatch_plans.c.expected_revenue,
+            dispatch_scores.c.realised_revenue,
+            dispatch_scores.c.perfect_revenue,
+            dispatch_scores.c.capture_rate,
+            dispatch_scores.c.cycles,
+        )
+        .join(forecast_scores, forecast_scores.c.forecast_run_id == forecast_runs.c.id)
+        .outerjoin(dispatch_plans, dispatch_plans.c.forecast_run_id == forecast_runs.c.id)
+        .outerjoin(dispatch_scores, dispatch_scores.c.plan_id == dispatch_plans.c.id)
+        .order_by(forecast_runs.c.delivery_day, forecast_runs.c.model_name, dispatch_plans.c.id)
+    )
+    columns = [
+        "delivery_day",
+        "model_name",
+        "model_version_id",
+        "periods",
+        "mae",
+        "rmse",
+        "pinball",
+        "crps",
+        "coverage",
+        "battery",
+        "expected_revenue",
+        "realised_revenue",
+        "perfect_revenue",
+        "capture_rate",
+        "cycles",
+    ]
+    frame = pd.DataFrame(conn.execute(query).mappings().all(), columns=columns)
+    numeric = [c for c in columns[3:] if c != "battery"]
+    frame[numeric] = frame[numeric].astype(float)
     return frame

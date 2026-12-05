@@ -12,6 +12,13 @@ Two header/detail pairs:
   battery specification, with the revenue it expects at the forecast prices.
 - ``dispatch_periods``: the plan's half-hourly charge, discharge and state of charge.
 
+Then the outcomes, filled in by the scoring job once a day's prices are published:
+
+- ``realised_prices``: the half-hourly Market Index Price as published by Elexon.
+- ``forecast_scores``: one row per forecast run: its errors against the realised prices.
+- ``dispatch_scores``: one row per dispatch plan: what it earned at the realised prices, what
+  perfect foresight would have earned, and the ratio (the live capture rate).
+
 All timestamps are ``timestamptz`` (stored as UTC), matching the package's tz-aware UTC
 convention. Changes to this file need an Alembic migration: run
 ``uv run alembic revision --autogenerate -m "..."`` and review the result.
@@ -142,4 +149,64 @@ dispatch_periods = sa.Table(
     sa.Column("soc_mwh", sa.Double, nullable=False),
     sa.CheckConstraint("charge_mw >= 0 AND discharge_mw >= 0", name="power_non_negative"),
     sa.CheckConstraint("soc_mwh >= 0", name="soc_non_negative"),
+)
+
+realised_prices = sa.Table(
+    "realised_prices",
+    metadata,
+    sa.Column("period_start", sa.DateTime(timezone=True), primary_key=True),
+    # Market Index Price, GBP/MWh. NULL when nothing traded in the period (no meaningful price).
+    sa.Column("price", sa.Double),
+    sa.Column("volume_mwh", sa.Double),
+    # When this value was fetched from Elexon (updated if a re-fetch finds it changed).
+    sa.Column(
+        "fetched_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+)
+
+forecast_scores = sa.Table(
+    "forecast_scores",
+    metadata,
+    sa.Column(
+        "forecast_run_id",
+        sa.Integer,
+        sa.ForeignKey("forecast_runs.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    # Periods scored: those with a realised price (all of them on almost every day).
+    sa.Column("periods", sa.Integer, nullable=False),
+    # The backtest leaderboard's metrics, GBP/MWh (coverage: share inside the q10-q90 band).
+    sa.Column("mae", sa.Double, nullable=False),
+    sa.Column("rmse", sa.Double, nullable=False),
+    sa.Column("pinball", sa.Double, nullable=False),
+    sa.Column("crps", sa.Double, nullable=False),
+    sa.Column("coverage", sa.Double, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+    sa.CheckConstraint("periods > 0", name="periods_positive"),
+)
+
+dispatch_scores = sa.Table(
+    "dispatch_scores",
+    metadata,
+    sa.Column(
+        "plan_id",
+        sa.Integer,
+        sa.ForeignKey("dispatch_plans.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    # The three below are NULL when some period of the day has no realised price, so the plan
+    # can't be settled (the backtest skips such days too).
+    # The plan settled at the realised prices, GBP.
+    sa.Column("realised_revenue", sa.Double),
+    # The same battery dispatched with the realised prices known in advance, GBP.
+    sa.Column("perfect_revenue", sa.Double),
+    # realised / perfect. Also NULL if perfect foresight earns nothing (a flat-price day).
+    sa.Column("capture_rate", sa.Double),
+    # Full-equivalent cycles the plan used.
+    sa.Column("cycles", sa.Double, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
 )

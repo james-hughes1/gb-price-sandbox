@@ -1,10 +1,11 @@
-"""The daily job: retrain what's due, forecast tomorrow, plan the battery.
+"""The daily job: retrain what's due, forecast tomorrow, plan the battery, score yesterday.
 
 ``python -m gb_price_sandbox.jobs.daily`` brings the database schema up to date, then runs
-:mod:`~gb_price_sandbox.jobs.retrain` and :mod:`~gb_price_sandbox.jobs.forecast` in one process,
-so one scheduled Cloud Run job covers the whole morning. Every step is idempotent, so a re-run
-after a failure only does what's missing. Run it at or after 10:00 London: the forecast step
-refuses to run before the issue time.
+:mod:`~gb_price_sandbox.jobs.retrain`, :mod:`~gb_price_sandbox.jobs.forecast` and
+:mod:`~gb_price_sandbox.jobs.score` in one process, so one scheduled Cloud Run job covers the
+whole morning. Every step is idempotent, so a re-run after a failure only does what's missing.
+Run it at or after 10:00 London: the forecast step refuses to run before the issue time (the
+scoring step still runs).
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from gb_price_sandbox.db import migrate
 from gb_price_sandbox.db.store import engine_from_settings
 from gb_price_sandbox.jobs.forecast import TooEarlyError, forecast, plan_dispatch, report
 from gb_price_sandbox.jobs.retrain import LIVE_MODELS, next_delivery_day, retrain
+from gb_price_sandbox.jobs.score import report as report_scores
+from gb_price_sandbox.jobs.score import score
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,20 +42,25 @@ def main(argv: list[str] | None = None) -> int:
     migrate.upgrade(settings.database_url)
     day = args.day or next_delivery_day()
     retrained = retrain(day, settings, engine, models=LIVE_MODELS)
+    too_early = None
     try:
         forecasts = forecast(day, settings, engine, models=LIVE_MODELS)
     except TooEarlyError as exc:
-        print(f"Not forecasting: {exc}")
-        return 1
+        too_early, forecasts = exc, []
     plans = plan_dispatch(day, engine)
+    # Independent of today's forecast: scores every past day whose prices are now published.
+    scores = score(settings, engine)
 
     print(f"Retrain for forecasts from {day}")
     for o in retrained:
         print(f"  {o.model_name:<20} {o.status:<12} version={o.version_id}  {o.reason}")
+    if too_early is not None:
+        print(f"Not forecasting: {too_early}")
     report(f"Forecasts for {day}", forecasts)
     report(f"Battery plans for {day}", plans)
-    statuses = [o.status for o in retrained] + [o.status for o in [*forecasts, *plans]]
-    return 1 if "failed" in statuses else 0
+    report_scores("Scores", scores)
+    statuses = [o.status for o in [*retrained, *forecasts, *plans, *scores]]
+    return 1 if too_early is not None or "failed" in statuses else 0
 
 
 if __name__ == "__main__":
